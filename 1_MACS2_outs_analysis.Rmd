@@ -1,0 +1,322 @@
+
+# Env
+```{r}
+rm(list = ls())
+getwd()
+```
+## Library
+```{r}
+library(BiocManager)
+library(ChIPseeker)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)  
+library(org.Hs.eg.db)
+library(GenomicRanges)
+library(ggplot2)
+library(ChIPQC)
+```
+## function
+```{r}
+# Funzione per convertire i geneId in SYMBOL
+convert_to_symbol <- function(ids, ref_df) {
+  symbols <- ref_df$SYMBOL[match(ids, ref_df$geneId)]
+  # se vuoi, sostituisci i NA con l’ID originale
+  symbols[is.na(symbols)] <- ids[is.na(symbols)]
+  return(symbols)
+}
+
+plot_peak_counts_2 <- function(peakAnno_list, 
+                              plot_type = "both",
+                              peak_color = "orange",
+                              gene_color = "steelblue",
+                              title = NULL,
+                              text_size = 4,
+                              angle_x = 90) {
+  
+  # Input validation
+  if (!is.list(peakAnno_list) || is.null(names(peakAnno_list))) {
+    stop("peakAnno_list must be a named list")
+  }
+  
+  if (!plot_type %in% c("peaks", "both")) {
+    stop("plot_type must be either 'peaks' or 'both'")
+  }
+  
+  # Count peaks and genes for each sample
+  df_counts <- data.frame(
+    Sample = names(peakAnno_list),
+    PeakCount = sapply(peakAnno_list, function(x) length(x@anno)),
+    gene_count = sapply(peakAnno_list, function(x) length(unique(x@anno$geneId)))
+  )
+  
+  # Order samples by descending peak count
+  df_counts$Sample <- factor(df_counts$Sample, 
+                              levels = df_counts$Sample[order(-df_counts$PeakCount)])
+  
+  # Create plot based on type
+  if (plot_type == "peaks") {
+    # Plot only peak counts
+    if (is.null(title)) {
+      title <- "Number of Peaks per Sample"
+    }
+    
+    p <- ggplot(df_counts, aes(x = Sample, y = PeakCount)) +
+      geom_bar(stat = "identity", fill = peak_color) +
+      geom_text(aes(label = PeakCount), vjust = -0.5, size = text_size) +
+      theme_minimal() +
+      labs(
+        title = title,
+        x = "Sample",
+        y = "Number of Peaks"
+      ) +
+      theme(axis.text.x = element_text(angle = angle_x, hjust = 1)) +
+      coord_cartesian(clip = "off")
+    
+  } else if (plot_type == "both") {
+    # Plot both peaks and genes
+    if (is.null(title)) {
+      title <- "Number of Peaks and Genes per Sample"
+    }
+    
+    p <- ggplot(df_counts, aes(x = Sample)) +
+      # PeakCount
+      geom_bar(aes(y = PeakCount), stat = "identity", fill = peak_color) +
+      geom_text(aes(y = PeakCount, label = PeakCount), 
+                vjust = -0.5, size = text_size) +
+      # gene_count
+      geom_bar(aes(y = gene_count), stat = "identity", fill = gene_color) +
+      geom_text(aes(y = gene_count, label = gene_count), 
+                vjust = 1, size = text_size, color = "black") +
+      theme_minimal() +
+      labs(
+        title = title,
+        x = "Sample",
+        y = "Count"
+      ) +
+      theme(axis.text.x = element_text(angle = angle_x, hjust = 1)) +
+      coord_cartesian(clip = "off")
+  }
+  
+  return(p)
+}
+
+copute_Ratio_andlogPadj_clusterProfiler <- function(df){
+  Ratio = c()
+  for (i in df$GeneRatio){
+    Ratio = c(Ratio, round(eval(parse(text=i)), digits = 3))
+  }
+  df$Ratio <- Ratio
+  df$Adjusted.P.value_log10 <- -log10(df$p.adjust)
+  return(df)
+}
+```
+
+# read MACS results
+```{r}
+list_macs_dir <- list.files("/gpfs/ycga/work/strazzabosco/sd2426/Nathanson/chipSeqNath_Zha_Dejian/shareResults/20250916_ChIPseq_hg38_n24_SMARTCleaner/", full.names = T, pattern = "macs")
+list_macs_dir <- list_macs_dir[grep(x = list_macs_dir, pattern = "zip", invert = T)]
+xls_macs2_out_path <- list.files(paste0(list_macs_dir, "/0"), pattern = "xls$", full.names = T)
+intresting_samples <- c("U2OS_IP3_NLS_EGF_MYH9", "U2OS_RFP_EGF_MYH9")
+```
+
+```{r}
+txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+list_peakAnno_macs <- c()
+list_macs_out <- list()
+sample_names <- basename(xls_macs2_out_path)
+sample_names <- gsub(x = sample_names, pattern = "_0_peaks.xls", replacement = "")
+for(i in seq_along(xls_macs2_out_path)){
+  df_tmp <- read.table(xls_macs2_out_path[i])  
+  colnames(df_tmp) <- df_tmp[1,]
+  df_tmp <- df_tmp[-1,]
+  df_tmp$fold_enrichment <- as.double(df_tmp$fold_enrichment)
+  df_tmp$`-log10(qvalue)` <- as.double(df_tmp$`-log10(qvalue)`)
+  df_tmp <- df_tmp[df_tmp$`-log10(qvalue)` > 2 & df_tmp$fold_enrichment > 5,]
+  
+  list_macs_out[[i]] <- GRanges(
+  seqnames = df_tmp$chr,
+  ranges = IRanges(
+    start = as.numeric(df_tmp$start), end = as.numeric(df_tmp$end)),
+    strand = "*",  # MACS2 non fornisce strand info,
+    length = df_tmp$length,
+    abs_summit = df_tmp$abs_summit,
+    pileup = df_tmp$pileup,
+    fold_enrichment = as.double(df_tmp$fold_enrichment),
+    name = df_tmp$name,
+    pvalue_log10 = as.double(df_tmp$`-log10(pvalue)`),
+    qvalue_log10 = as.double(df_tmp$`-log10(qvalue)`),
+    chr = df_tmp$chr
+  )
+  list_peakAnno_macs[[i]] <- annotatePeak(list_macs_out[[i]], tssRegion=c(-3000, 3000), TxDb=txdb, annoDb="org.Hs.eg.db")
+}
+names(list_macs_out) <- sample_names
+names(list_peakAnno_macs) <- sample_names
+```
+
+# Plot n peaks
+```{r}
+# crete a reference to convert from Entrex ID to Symbol
+library(dplyr)
+all_annotations <- bind_rows(
+  lapply(names(list_peakAnno_macs), function(name) {
+    df <- as.data.frame(list_peakAnno_macs[[name]]@anno)
+    df$sample <- name
+    df
+  })
+)
+
+all_annotations_genes <- all_annotations[c("ENSEMBL", "SYMBOL", "geneId")]
+all_annotations_genes_unique <- all_annotations_genes[!duplicated(all_annotations_genes),]
+
+```
+
+```{r}
+plot_peak_counts_2(list_peakAnno_macs[intresting_samples])
+```
+
+```{r, fig.height=10, fig.width=10}
+library(ggplot2)
+
+df_chr_list <- lapply(list_peakAnno_macs, as.data.frame)
+count_chr_list <- lapply(df_chr_list, function(x) as.data.frame(table(x$chr)))
+for(i in seq_along(count_chr_list)){
+  count_chr_list[[i]]$sample <- names(count_chr_list)[i]
+}
+count_chr_df <- do.call(rbind, count_chr_list)
+colnames(count_chr_df) <- c("Chromosome", "PeakCount", "sample")
+count_chr_df <- subset(count_chr_df, Chromosome != "chr22_KI270733v1_random")
+
+
+all_chr_tmp <- as.character(unique(count_chr_df$Chromosome))
+
+# Definisci l'ordine desiderato
+level_Chr <- c(paste0("chr", 1:22), "chrX")
+
+# Verifica quali livelli sono presenti nei dati
+all(level_Chr %in% count_chr_df$Chromosome)
+
+# SOLUZIONE: Converti Chromosome in factor con i livelli specificati
+count_chr_df$Chromosome <- factor(count_chr_df$Chromosome, levels = level_Chr)
+```
+
+
+```{r, fig.height=4, fig.width=8}
+ggplot(subset(count_chr_df, sample %in% intresting_samples), aes(x = Chromosome, y = PeakCount)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  geom_text(aes(label = PeakCount), vjust = -0.5, size = 2.5) +
+  theme_minimal() +
+  labs(
+    title = "Distribution of Peaks per Chromosome",
+    x = "Chromosome",
+    y = "Number of Peaks"
+  ) +
+  theme(axis.text.x = element_text(angle = 65, hjust = 1)) +
+  expand_limits(y = max(count_chr_df$PeakCount) * 1.1) +
+  facet_wrap(~sample, ncol = 2)
+```
+
+```{r}
+annot_name <- c("Promoter (<=1kb)", "Promoter (1-2kb)", "Promoter (2-3kb)", "5' UTR", "3' UTR",
+                "1st Exon", "Other Exon","1st Intron", "Other Intron", "Downstream (<=300)",
+                "Distal Intergenic" )
+colori_annot <- dittoSeq::dittoColors()[1:length(annot_name)]
+names(colori_annot) <- annot_name
+
+annot_distance <- c("1-3 kb", "5-10 kb", "10-100 kb", ">100 kb", "0 bp-1 kb", "3-5 kb")
+annot_distance_color <- RColorBrewer::brewer.pal(n = length(annot_distance), "Dark2")
+names(annot_distance_color) <- annot_distance
+```
+
+```{r, fig.height=3, fig.width=10}
+plotAnnoBar(list_peakAnno_macs[intresting_samples])+scale_fill_manual(values = colori_annot)
+plotDistToTSS(list_peakAnno_macs[intresting_samples])+scale_fill_manual(values = annot_distance_color)
+```
+
+
+# encrich ChipSeeker
+```{r}
+library(ReactomePA)
+library(org.Hs.eg.db)
+
+gene_entrez_list <- list()
+
+for(i in seq_along(list_peakAnno_macs)){
+  df_tmp <- as.data.frame(list_peakAnno_macs[[i]]@anno)
+  df_tmp <- subset(df_tmp, fold_enrichment > 5)
+  gene_entrez_list[[i]] <- df_tmp$geneId
+}
+
+names(gene_entrez_list) <- names(list_peakAnno_macs)
+```
+
+```{r, fig.height=25, fig.width=14}
+library(clusterProfiler)
+compKEGG <- compareCluster(geneCluster   = gene_entrez_list,
+                         fun           = "enrichKEGG",
+                         pvalueCutoff  = 0.05,
+                         pAdjustMethod = "BH",
+                         maxGSSize = 500)
+
+compGO_BP <- compareCluster(geneCluster   = gene_entrez_list,
+                         fun           = "enrichGO",
+                         pvalueCutoff  = 0.05,
+                         pAdjustMethod = "BH",
+                         OrgDb = "org.Hs.eg.db",
+                         ont = "BP")
+compGO_MF <- compareCluster(geneCluster   = gene_entrez_list,
+                         fun           = "enrichGO",
+                         pvalueCutoff  = 0.05,
+                         pAdjustMethod = "BH",
+                         OrgDb = "org.Hs.eg.db",
+                         ont = "MF")
+compGO_CC <- compareCluster(geneCluster   = gene_entrez_list,
+                         fun           = "enrichGO",
+                         pvalueCutoff  = 0.05,
+                         pAdjustMethod = "BH",
+                         OrgDb = "org.Hs.eg.db",
+                         ont = "CC")
+
+compPathway <- compareCluster(geneCluster   = gene_entrez_list,
+                         fun           = "enrichPathway",
+                         pvalueCutoff  = 0.05,
+                         pAdjustMethod = "BH")
+```
+
+
+```{r, fig.height=10, fig.width=10}
+full_enrich <-rbind(cbind(compKEGG@compareClusterResult[,!colnames(compKEGG@compareClusterResult) %in% c("category", "subcategory")], DB = "KEGG"),
+                    cbind(compGO_BP@compareClusterResult, DB = "GO_BP"),
+                    cbind(compGO_CC@compareClusterResult, DB = "GO_CC"),
+                    cbind(compGO_MF@compareClusterResult, DB = "GO_MF"),
+                    cbind(compPathway@compareClusterResult, DB = "compPathway"))
+full_enrich_sign <- subset(full_enrich, p.adjust < 0.05)
+full_enrich_sign <- copute_Ratio_andlogPadj_clusterProfiler(full_enrich_sign)
+entrez_ID_tmp <- unlist(lapply(full_enrich_sign$geneID, function(x) strsplit(x, split = "\\/")), recursive = F)
+full_enrich_sign$geneSymbol <- unlist(lapply(lapply(entrez_ID_tmp, convert_to_symbol, ref_df = all_annotations_genes_unique), paste, collapse = ";"))
+full_enrich_sign_top30 <- do.call(rbind, lapply(split(full_enrich_sign, full_enrich_sign$Cluster), function(x) x[order(x$p.adjust),][1:30,]))
+full_enrich_sign_top30 <- full_enrich_sign_top30[!apply(full_enrich_sign_top30, 1, function(x) all(is.na(x))),]
+
+full_enrich_sign_top30_sub <- subset(full_enrich_sign_top30, Cluster %in% intresting_samples)
+p <- ggplot(full_enrich_sign_top30_sub, aes(y = factor(full_enrich_sign_top30_sub$Description, 
+                                         levels = unique(full_enrich_sign_top30_sub$Description[order(full_enrich_sign_top30_sub$Cluster,
+                                                                                                      full_enrich_sign_top30_sub$Adjusted.P.value_log10)])),
+                              x = Cluster, 
+                              fill = Adjusted.P.value_log10, 
+                              size = Count))+
+    geom_point(shape = 21, colour = "black", stroke = 0.1) +
+            scale_fill_gradientn(colours = c('pink', 'red', 'darkred', 'black'))+ 
+    theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+```
+
+# UpSet Plot
+
+```{r, fig.height=3, fig.width=5}
+library(ComplexHeatmap)
+genes= gene_entrez_list[intresting_samples]
+stack(genes)
+m = make_comb_mat(genes)
+p_UpSet_tmp <- UpSet(m, comb_order = order(comb_size(m)),
+                     top_annotation = upset_top_annotation(m, add_numbers = TRUE),
+  right_annotation = upset_right_annotation(m, add_numbers = TRUE), column_title = "UpSet plot of Gene Overlaps")
+print(p_UpSet_tmp)
+```
+
